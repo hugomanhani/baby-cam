@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#14110f">
+<meta name="referrer" content="no-referrer">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>Baby Cam</title>
+<style>
+:root { --bg:#14110f; --panel:#231e1a; --line:#5c5047; --text:#f4ebe0; --dim:#b8a999; --amber:#f2b266; --red:#c93f35; }
+* { box-sizing:border-box; }
+[hidden] { display:none !important; }
+html, body { height:100%; margin:0; background:var(--bg); color:var(--text); }
+body { font:17px/1.45 system-ui, -apple-system, sans-serif; }
+button, input { font:inherit; color:inherit; }
+button { min-height:52px; padding:0 20px; border:1px solid var(--line); border-radius:14px; background:var(--panel); font-weight:600; cursor:pointer; }
+button.primary { background:var(--amber); border-color:var(--amber); color:#221507; }
+button:focus-visible, input:focus-visible { outline:3px solid var(--text); outline-offset:2px; }
+button:disabled { opacity:.5; }
+h1 { font-size:34px; line-height:1.1; margin:0 0 8px; }
+p { margin:0; } .dim { color:var(--dim); }
+.page { max-width:440px; min-height:100%; margin:auto; display:flex; flex-direction:column; justify-content:center; gap:16px;
+  padding:calc(24px + env(safe-area-inset-top)) 24px calc(24px + env(safe-area-inset-bottom)); }
+.page button { width:100%; }
+#join { display:flex; flex-direction:column; gap:12px; margin-top:16px; padding-top:28px; border-top:1px solid var(--line); }
+#codeInput { width:100%; min-height:60px; border:1px solid var(--line); border-radius:14px; background:var(--panel); text-align:center;
+  font:600 26px ui-monospace, Menlo, monospace; letter-spacing:.1em; text-transform:uppercase; }
+.live { position:fixed; inset:0; background:#000; }
+.live video { width:100%; height:100%; object-fit:contain; }
+.bar { position:absolute; left:0; right:0; padding:16px; background:rgba(20,17,15,.86); }
+.top { top:0; padding-top:calc(16px + env(safe-area-inset-top)); }
+.bottom { bottom:0; padding-bottom:calc(16px + env(safe-area-inset-bottom)); }
+.row { display:flex; gap:10px; margin-top:12px; } .row button { flex:1; padding:0 8px; }
+#code { font:700 34px ui-monospace, Menlo, monospace; letter-spacing:.06em; user-select:all; -webkit-user-select:all; }
+#meter { height:10px; margin-top:12px; border-radius:5px; background:#4a4038; overflow:hidden; }
+#level { height:100%; background:var(--amber); transform:scaleX(0); transform-origin:left; transition:transform .1s linear; }
+#dark { position:fixed; inset:0; width:100%; min-height:0; border:0; border-radius:0; background:#000; color:#4d443c; font-weight:400; }
+#alarm { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:20px; padding:24px;
+  text-align:center; background:var(--red); font-size:24px; font-weight:700; }
+#alarm button { color:var(--text); }
+</style>
+</head>
+<body>
+<main id="home" class="page">
+  <div><h1>Baby Cam</h1><p class="dim">Leave one phone with the baby. Watch and listen on another.</p></div>
+  <button id="startCam" class="primary">Use this phone as the camera</button>
+  <form id="join">
+    <label for="codeInput">Watching? Enter the passcode shown on the camera phone.</label>
+    <input id="codeInput" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="12" placeholder="XXXX-XXXX">
+    <button>Watch</button>
+  </form>
+  <p id="homeMsg" role="alert"></p>
+</main>
+
+<section id="cam" class="live" hidden>
+  <video id="preview" autoplay muted playsinline></video>
+  <div class="bar top">
+    <p class="dim">Passcode</p><div id="code"></div><p id="camStatus" role="status"></p>
+  </div>
+  <div class="bar bottom">
+    <p class="dim">Keep this page open and the phone plugged in.</p>
+    <div class="row"><button id="share" class="primary">Share link</button><button id="darken">Darken screen</button></div>
+    <div class="row"><button id="flip">Flip camera</button><button id="newCode">New passcode</button><button id="stopCam">Stop</button></div>
+  </div>
+  <button id="dark" hidden>Camera is on. Tap to show controls.</button>
+</section>
+
+<section id="view" class="live" hidden>
+  <video id="remote" autoplay playsinline></video>
+  <div class="bar top"><p id="viewStatus" role="status"></p></div>
+  <div class="bar bottom">
+    <p class="dim">Sound in the room</p><div id="meter"><div id="level"></div></div>
+    <div class="row"><button id="mute">Mute</button><button id="stopView">Stop watching</button></div>
+  </div>
+  <div id="alarm" role="alert" hidden><span id="alarmText"></span><button id="silence">Silence alarm</button></div>
+</section>
+
+<script>
+'use strict';
+// The relay only introduces the two phones. Everything sent through it is encrypted
+// with a key derived from the passcode, and video/audio never go through it.
+// It is the public PeerJS server; run your own with `npx peer --port 9000`.
+const RELAY = 'wss://0.peerjs.com/peerjs';
+const ICE = [
+  { urls: 'stun:stun.l.google.com:19302' },
+  // Fallback for networks that block direct connections (carries only encrypted media).
+  { urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'], username: 'peerjs', credential: 'peerjsp' },
+];
+const MAX_VIEWERS = 4;
+const ALARM_AFTER = 15000; // ms without a healthy signal from the camera
+const CODE_CHARS = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // 32 characters, no 0/O/1/I
+
+const $ = (id) => document.getElementById(id);
+const show = (id) => ['home', 'cam', 'view'].forEach((s) => { $(s).hidden = s !== id; });
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch {} },
+};
+
+/* ---------- Passcode and encryption ---------- */
+const enc = new TextEncoder();
+const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
+const random = (n) => crypto.getRandomValues(new Uint8Array(n));
+const makeCode = () => [...random(8)].map((b) => CODE_CHARS[b & 31]).join('');
+const cleanCode = (s) => s.toUpperCase().replace(/[^0-9A-Z]/g, '');
+const validCode = (c) => c.length === 8 && [...c].every((ch) => CODE_CHARS.includes(ch));
+const prettyCode = (c) => c.slice(0, 4) + '-' + c.slice(4);
+
+// One slow hash gives both the camera's address on the relay and the encryption key.
+async function deriveSecrets(code) {
+  const base = await crypto.subtle.importKey('raw', enc.encode(code), 'PBKDF2', false, ['deriveBits']);
+  const bits = new Uint8Array(await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', hash: 'SHA-512', salt: enc.encode('baby-cam-v1'), iterations: 300000 }, base, 512));
+  return {
+    id: 'babycam-' + hex(bits.slice(0, 16)),
+    key: await crypto.subtle.importKey('raw', bits.slice(32), 'AES-GCM', false, ['encrypt', 'decrypt']),
+  };
+}
+async function seal(key, label, text) {
+  const iv = random(12);
+  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(label) }, key, enc.encode(text));
+  return { iv: hex(iv), data: hex(new Uint8Array(data)) };
+}
+async function unseal(key, label, box) {
+  const un = (h) => Uint8Array.from(h.match(/../g), (x) => parseInt(x, 16));
+  return new TextDecoder().decode(await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: un(box.iv), additionalData: enc.encode(label) }, key, un(box.data)));
+}
+
+/* ---------- Relay ---------- */
+function openRelay(id, token, { onOpen, onMessage, onClose }) {
+  const ws = new WebSocket(`${RELAY}?key=peerjs&id=${id}&token=${token}&version=1.5.4`);
+  let beat, done = false;
+  const finish = (reason) => {
+    if (done) return;
+    done = true; clearInterval(beat); clearTimeout(slow); ws.close(); onClose(reason);
+  };
+  const slow = setTimeout(() => finish('timeout'), 12000);
+  ws.onmessage = (e) => {
+    if (done) return;
+    let m; try { m = JSON.parse(e.data); } catch { return; }
+    if (m.type === 'OPEN') {
+      clearTimeout(slow);
+      beat = setInterval(() => { if (ws.readyState === 1) ws.send('{"type":"HEARTBEAT"}'); }, 5000);
+      onOpen();
+    } else if (m.type === 'ID-TAKEN') finish('taken');
+    else onMessage(m);
+  };
+  ws.onclose = ws.onerror = () => finish('lost');
+  return {
+    send(type, dst, payload) { if (ws.readyState === 1) ws.send(JSON.stringify({ type, dst, payload })); },
+    close() { done = true; clearInterval(beat); clearTimeout(slow); ws.close(); },
+  };
+}
+// Collect network routes before sending, so each side sends just one message.
+function gathered(pc) {
+  return new Promise((resolve) => {
+    if (pc.iceGatheringState === 'complete') return resolve();
+    setTimeout(resolve, 2500);
+    pc.addEventListener('icegatheringstatechange', () => { if (pc.iceGatheringState === 'complete') resolve(); });
+  });
+}
+
+/* ---------- Keep the screen on ---------- */
+let wantAwake = false, lock = null;
+async function keepAwake(on) {
+  wantAwake = on;
+  if (!on) { if (lock) lock.release().catch(() => {}); lock = null; return; }
+  if (document.hidden || (lock && !lock.released)) return;
+  try {
+    const l = await navigator.wakeLock.request('screen');
+    if (wantAwake) lock = l; else l.release();
+  } catch {}
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return;
+  if (wantAwake) keepAwake(true);
+  if (cam) reviveCamera();
+});
+
+/* ---------- Camera phone ---------- */
+let cam = null;
+// Noise suppression is off because it can treat crying as background noise.
+const AUDIO = { echoCancellation: false, noiseSuppression: false, autoGainControl: true };
+const videoWant = (facing) => ({ facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24, max: 30 } });
+const getMedia = (c) => navigator.mediaDevices.getUserMedia(c);
+
+function mediaError(e) {
+  if (e.name === 'NotAllowedError') return 'Camera and microphone access is blocked. Allow both for this site in your browser settings, then try again.';
+  if (e.name === 'NotFoundError') return 'This device needs both a camera and a microphone.';
+  if (e.name === 'NotReadableError') return 'Another app is using the camera or microphone. Close it and try again.';
+  return 'The camera could not start: ' + e.message;
+}
+
+async function startCamera() {
+  $('homeMsg').textContent = ''; $('startCam').disabled = true;
+  try {
+    const stream = await getMedia({ audio: AUDIO, video: videoWant('environment') });
+    cam = { stream, facing: 'environment', viewers: new Map(), relay: null, run: 0, busy: false };
+    $('preview').srcObject = stream;
+    show('cam'); keepAwake(true); goOnline();
+  } catch (e) { $('homeMsg').textContent = mediaError(e); }
+  $('startCam').disabled = false;
+}
+
+async function goOnline() {
+  const me = cam, run = ++me.run;
+  if (me.relay) me.relay.close();
+  let code = store.get('camCode'), token = store.get('camToken');
+  if (!code || !validCode(code) || !token) {
+    code = makeCode(); token = hex(random(16));
+    store.set('camCode', code); store.set('camToken', token);
+  }
+  me.code = code;
+  $('code').textContent = prettyCode(code);
+  camStatus('Connecting…');
+  const secrets = await deriveSecrets(code);
+  const connect = () => {
+    if (cam !== me || run !== me.run) return;
+    me.relay = openRelay(secrets.id, token, {
+      onOpen: () => { me.online = true; camStatus(); },
+      onMessage: (m) => { if (m.type === 'OFFER') answerViewer(me, run, secrets.key, m).catch(() => {}); },
+      onClose: (why) => {
+        if (cam !== me || run !== me.run) return;
+        me.online = false;
+        camStatus(why === 'taken' ? 'This passcode is in use on another camera. Tap New passcode.' : 'No connection. Retrying…');
+        setTimeout(connect, 4000);
+      },
+    });
+  };
+  connect();
+}
+
+function camStatus(text) {
+  if (text) cam.note = text; else if (cam.online) cam.note = '';
+  const n = [...cam.viewers.values()].filter((v) => v.live).length;
+  const watching = n ? `${n} watching` : 'Ready. Nobody is watching yet.';
+  $('camStatus').textContent = cam.note ? (n ? `${watching}. ${cam.note}` : cam.note) : watching;
+}
+
+async function answerViewer(me, run, key, m) {
+  // Decryption fails, and the request is ignored, unless the viewer has the passcode.
+  const { sid, sdp } = JSON.parse(await unseal(key, 'offer', m.payload));
+  if (cam !== me || run !== me.run || me.viewers.has(sid)) return;
+  if (me.viewers.size >= MAX_VIEWERS) return me.relay.send('ANSWER', m.src, await seal(key, 'answer' + sid, '{"full":true}'));
+
+  const pc = new RTCPeerConnection({ iceServers: ICE });
+  const v = { pc, live: false };
+  let beat;
+  v.drop = () => { clearInterval(beat); clearTimeout(giveUp); pc.close(); if (me.viewers.delete(sid) && cam === me) camStatus(); };
+  const giveUp = setTimeout(() => { if (!v.live) v.drop(); }, 30000);
+  me.viewers.set(sid, v);
+  pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') v.drop(); };
+  pc.ondatachannel = ({ channel }) => {
+    const tell = () => {
+      const ok = !document.hidden && me.stream.getTracks().length === 2 &&
+        me.stream.getTracks().every((t) => t.readyState === 'live' && !t.muted);
+      if (channel.readyState === 'open') channel.send(ok ? 'ok' : 'paused');
+    };
+    const opened = () => { if (v.live) return; v.live = true; camStatus(); tell(); beat = setInterval(tell, 2000); };
+    channel.onopen = opened; channel.onclose = v.drop;
+    if (channel.readyState === 'open') opened();
+  };
+  try {
+    await pc.setRemoteDescription({ type: 'offer', sdp });
+    me.stream.getTracks().forEach((t) => pc.addTrack(t, me.stream));
+    await pc.setLocalDescription(await pc.createAnswer());
+    await gathered(pc);
+    me.relay.send('ANSWER', m.src, await seal(key, 'answer' + sid, JSON.stringify({ sdp: pc.localDescription.sdp })));
+  } catch (e) { v.drop(); }
+}
+
+async function swapTrack(me, constraints) {
+  const track = (await getMedia(constraints)).getTracks()[0];
+  if (cam !== me) return track.stop();
+  me.stream.getTracks().filter((t) => t.kind === track.kind).forEach((t) => { t.stop(); me.stream.removeTrack(t); });
+  me.stream.addTrack(track);
+  $('preview').srcObject = me.stream;
+  for (const { pc } of me.viewers.values()) {
+    const tr = pc.getTransceivers().find((t) => t.receiver.track.kind === track.kind);
+    if (tr) tr.sender.replaceTrack(track).catch(() => {});
+  }
+}
+async function flipCamera() {
+  const me = cam;
+  if (me.busy) return;
+  me.busy = true;
+  const old = me.facing, next = old === 'environment' ? 'user' : 'environment';
+  me.stream.getVideoTracks().forEach((t) => t.stop()); // phones allow one open camera at a time
+  try { await swapTrack(me, { video: videoWant(next) }); me.facing = next; }
+  catch { try { await swapTrack(me, { video: videoWant(old) }); } catch (e) { if (cam === me) camStatus(mediaError(e)); } }
+  me.busy = false;
+}
+// A phone call or switching apps can end the camera or microphone; restart whichever stopped.
+async function reviveCamera() {
+  const me = cam;
+  if (me.busy) return;
+  me.busy = true;
+  const dead = (kind) => !me.stream.getTracks().some((t) => t.kind === kind && t.readyState === 'live');
+  try {
+    if (dead('video')) await swapTrack(me, { video: videoWant(me.facing) });
+    if (dead('audio')) await swapTrack(me, { audio: AUDIO });
+    $('preview').play().catch(() => {});
+  } catch (e) { if (cam === me) camStatus(mediaError(e)); }
+  me.busy = false;
+}
+setInterval(() => { if (cam && !document.hidden) reviveCamera(); }, 5000);
+
+function stopCamera() {
+  const me = cam;
+  [...me.viewers.values()].forEach((v) => v.drop());
+  if (me.relay) me.relay.close();
+  me.stream.getTracks().forEach((t) => t.stop());
+  cam = null; $('preview').srcObject = null;
+  keepAwake(false); show('home');
+}
+
+$('startCam').onclick = startCamera;
+$('stopCam').onclick = stopCamera;
+$('flip').onclick = flipCamera;
+$('darken').onclick = () => { $('dark').hidden = false; };
+$('dark').onclick = () => { $('dark').hidden = true; };
+$('newCode').onclick = () => {
+  if (!confirm('Create a new passcode? Everyone watching is disconnected and the old passcode stops working.')) return;
+  [...cam.viewers.values()].forEach((v) => v.drop());
+  store.set('camCode', ''); goOnline();
+};
+$('share').onclick = async () => {
+  const url = location.href.split('#')[0] + '#' + cam.code; // the part after # is never sent to the web host
+  try {
+    if (navigator.share) await navigator.share({ title: 'Baby Cam', url });
+    else { await navigator.clipboard.writeText(url); camStatus('Link copied. Anyone with it can watch.'); }
+  } catch (e) { if (e.name !== 'AbortError') camStatus('Could not share. Read out the passcode instead.'); }
+};
+
+/* ---------- Watching phone ---------- */
+let view = null;
+let audio = null;
+
+async function startViewing(code) {
+  audio = audio || new (window.AudioContext || window.webkitAudioContext)(); // must start from a tap
+  audio.resume();
+  const me = view = { code, lastOk: 0, seen: false, silenced: false, attempt: 0 };
+  $('remote').muted = false; $('mute').textContent = 'Mute';
+  $('viewStatus').textContent = 'Connecting…';
+  show('view'); keepAwake(true);
+  me.secrets = await deriveSecrets(code);
+  me.timer = setInterval(() => watchdog(me), 1000);
+  if (view === me) dial(me); else clearInterval(me.timer);
+}
+
+function hangUp(me) {
+  me.attempt++;
+  clearTimeout(me.retry);
+  if (me.relay) me.relay.close();
+  if (me.pc) me.pc.close();
+  me.relay = me.pc = null; me.up = false;
+}
+function redial(me, text) {
+  if (view !== me) return;
+  hangUp(me);
+  $('viewStatus').textContent = text;
+  me.retry = setTimeout(() => dial(me), 3000);
+}
+
+async function dial(me) {
+  if (view !== me) return;
+  hangUp(me);
+  const attempt = me.attempt, current = () => view === me && me.attempt === attempt;
+  const { id, key } = me.secrets, sid = hex(random(16));
+  const pc = me.pc = new RTCPeerConnection({ iceServers: ICE });
+  me.dialed = Date.now();
+  pc.addTransceiver('video', { direction: 'recvonly' });
+  pc.addTransceiver('audio', { direction: 'recvonly' });
+  const stream = new MediaStream();
+  pc.ontrack = ({ track }) => {
+    stream.addTrack(track);
+    if (stream.getTracks().length === 2 && current()) playRemote(stream);
+  };
+  pc.onconnectionstatechange = () => { if (current() && pc.connectionState === 'failed') redial(me, 'Connection lost. Reconnecting…'); };
+  const channel = pc.createDataChannel('status');
+  channel.onclose = () => { if (current()) redial(me, 'Camera disconnected. Reconnecting…'); };
+  channel.onmessage = ({ data }) => {
+    if (!current()) return;
+    me.up = true; me.seen = true; me.lastMessage = Date.now();
+    if (me.relay) { me.relay.close(); me.relay = null; } // introduction finished
+    if (data === 'ok') { me.lastOk = Date.now(); me.silenced = false; $('viewStatus').textContent = 'Live'; }
+    else { me.lastOk = me.lastOk || Date.now(); $('viewStatus').textContent = 'Camera paused. Check that Baby Cam is open on the other phone.'; }
+  };
+  try {
+    await pc.setLocalDescription(await pc.createOffer());
+    await gathered(pc);
+    if (!current()) return;
+    const offer = await seal(key, 'offer', JSON.stringify({ sid, sdp: pc.localDescription.sdp }));
+    if (!current()) return;
+    me.relay = openRelay('viewer-' + hex(random(16)), hex(random(8)), {
+      onOpen: () => me.relay.send('OFFER', id, offer),
+      onMessage: async (m) => {
+        if (!current()) return;
+        if (m.type === 'EXPIRE') return redial(me, 'Camera not found. Check the passcode and that the camera is on. Retrying…');
+        if (m.type !== 'ANSWER') return;
+        try {
+          const a = JSON.parse(await unseal(key, 'answer' + sid, m.payload));
+          if (!current()) return;
+          if (a.full) return redial(me, `${MAX_VIEWERS} phones are already watching. Retrying…`);
+          await pc.setRemoteDescription({ type: 'answer', sdp: a.sdp });
+        } catch {}
+      },
+      onClose: () => { if (current() && !me.up) redial(me, 'No connection. Retrying…'); },
+    });
+  } catch { if (current()) redial(me, 'Could not connect. Retrying…'); }
+}
+
+async function playRemote(stream) {
+  const video = $('remote');
+  video.srcObject = stream;
+  if (view.source) view.source.disconnect();
+  view.source = audio.createMediaStreamSource(new MediaStream(stream.getAudioTracks()));
+  view.analyser = audio.createAnalyser();
+  view.source.connect(view.analyser);
+  try { await video.play(); }
+  catch (e) {
+    if (e.name !== 'NotAllowedError') return;
+    video.muted = true; $('mute').textContent = 'Turn sound on';
+    video.play().catch(() => {});
+  }
+}
+
+// The camera reports in every 2 seconds. Silence means something is wrong.
+function watchdog(me) {
+  if (view !== me) return clearInterval(me.timer);
+  const now = Date.now();
+  if (me.up && now - me.lastMessage > 8000) redial(me, 'Connection lost. Reconnecting…');
+  else if (!me.up && me.pc && now - me.dialed > 25000) redial(me, 'Could not reach the camera. Retrying…');
+  const lost = me.seen && now - me.lastOk > ALARM_AFTER;
+  $('alarm').hidden = !lost || me.silenced;
+  if (lost && !me.silenced) { $('alarmText').textContent = 'You are not seeing the baby. ' + $('viewStatus').textContent; beep(); }
+}
+function beep() {
+  audio.resume();
+  const osc = audio.createOscillator(), gain = audio.createGain();
+  osc.type = 'square'; osc.frequency.value = 880; gain.gain.value = 0.25;
+  osc.connect(gain).connect(audio.destination);
+  osc.start(); osc.stop(audio.currentTime + 0.35);
+  if (navigator.vibrate) navigator.vibrate(300);
+}
+setInterval(() => {
+  let level = 0;
+  if (view && view.up && view.analyser) {
+    const buf = new Uint8Array(view.analyser.fftSize);
+    view.analyser.getByteTimeDomainData(buf);
+    level = Math.min(1, Math.sqrt(buf.reduce((s, x) => s + ((x - 128) / 128) ** 2, 0) / buf.length) * 5);
+  }
+  $('level').style.transform = `scaleX(${level})`;
+}, 100);
+
+$('silence').onclick = () => { view.silenced = true; $('alarm').hidden = true; };
+$('mute').onclick = () => {
+  const v = $('remote');
+  v.muted = !v.muted; $('mute').textContent = v.muted ? 'Turn sound on' : 'Mute';
+  audio.resume(); v.play().catch(() => {});
+};
+$('stopView').onclick = () => {
+  const me = view;
+  hangUp(me); clearInterval(me.timer);
+  if (me.source) me.source.disconnect();
+  view = null; $('remote').srcObject = null; $('alarm').hidden = true;
+  keepAwake(false); show('home');
+};
+$('join').onsubmit = (e) => {
+  e.preventDefault();
+  const code = cleanCode($('codeInput').value);
+  if (!validCode(code)) { $('homeMsg').textContent = 'The passcode is 8 letters and numbers, like K7MP-4XRQ. It never uses 0, O, 1 or I.'; return; }
+  $('homeMsg').textContent = ''; $('codeInput').blur();
+  store.set('viewCode', code);
+  startViewing(code);
+};
+
+/* ---------- Start ---------- */
+const linked = cleanCode(location.hash.slice(1));
+if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+const known = validCode(linked) ? linked : store.get('viewCode');
+if (known) $('codeInput').value = prettyCode(known);
+if (!window.isSecureContext || !navigator.mediaDevices || !window.RTCPeerConnection) {
+  $('homeMsg').textContent = 'Baby Cam needs an up-to-date browser and an https:// address.';
+  $('startCam').disabled = true;
+  $('join').querySelector('button').disabled = true;
+}
+</script>
+</body>
+</html>
