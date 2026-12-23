@@ -38,6 +38,8 @@ p { margin:0; } .dim { color:var(--dim); }
 #level { height:100%; background:var(--amber); transform:scaleX(0); transform-origin:left; transition:transform .1s linear; }
 .diag { font-size:13px; margin-top:6px; overflow-wrap:anywhere; }
 #dark { position:fixed; inset:0; width:100%; min-height:0; border:0; border-radius:0; background:#000; color:#4d443c; font-weight:400; }
+/* Red light disturbs sleep least. */
+#dark.glow { background:#ff5a2a; color:#7a1d00; }
 #alarm { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:20px; padding:24px;
   text-align:center; background:var(--red); font-size:24px; font-weight:700; }
 #alarm button { color:var(--text); }
@@ -62,8 +64,9 @@ p { margin:0; } .dim { color:var(--dim); }
   </div>
   <div class="bar bottom">
     <p class="dim">Keep this page open and the phone plugged in.</p>
-    <div class="row"><button id="share" class="primary">Share link</button><button id="darken">Darken screen</button></div>
-    <div class="row"><button id="flip">Flip camera</button><button id="newCode">New passcode</button><button id="stopCam">Stop</button></div>
+    <div class="row"><button id="share" class="primary">Share link</button><button id="glow">Night light</button></div>
+    <div class="row"><button id="darken">Darken screen</button><button id="flip">Flip camera</button></div>
+    <div class="row"><button id="newCode">New passcode</button><button id="stopCam">Stop</button></div>
   </div>
   <button id="dark" hidden>Camera is on. Tap to show controls.</button>
 </section>
@@ -73,6 +76,7 @@ p { margin:0; } .dim { color:var(--dim); }
   <div class="bar top"><p id="viewStatus" role="status"></p><p id="viewDiag" class="dim diag"></p></div>
   <div class="bar bottom">
     <p class="dim">Sound in the room</p><div id="meter"><div id="level"></div></div>
+    <div class="row"><button id="light" hidden>Turn light on</button><button id="brighten">Brighten</button></div>
     <div class="row"><button id="mute">Mute</button><button id="stopView">Stop watching</button></div>
   </div>
   <div id="alarm" role="alert" hidden><span id="alarmText"></span><button id="silence">Silence alarm</button></div>
@@ -98,7 +102,7 @@ const CODE_CHARS = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // 32 characters, no 0/O/
 const $ = (id) => document.getElementById(id);
 // A short trail of connection steps, shown on screen so problems can be diagnosed from a screenshot.
 // It never includes the passcode or network addresses.
-const VERSION = 'v3';
+const VERSION = 'v4';
 function trail(el, steps) { $(el).textContent = [VERSION, ...steps].join(' > '); }
 const routes = (sdp) => [...new Set([...sdp.matchAll(/ typ (\w+)/g)].map((m) => m[1]))].join('+') || 'none';
 const show = (id) => ['home', 'cam', 'view'].forEach((s) => { $(s).hidden = s !== id; });
@@ -275,13 +279,19 @@ async function answerViewer(me, run, key, m) {
     const tell = () => {
       const ok = !document.hidden && me.stream.getTracks().length === 2 &&
         me.stream.getTracks().every((t) => t.readyState === 'live' && !t.muted);
-      if (channel.readyState === 'open') channel.send(ok ? 'ok' : 'paused');
+      if (channel.readyState !== 'open') return;
+      channel.send(ok ? 'ok' : 'paused');
+      channel.send(lightState());
     };
     const opened = () => {
       if (v.live || beat) return;
       channel.send('proof:' + proof);
       if (full) { channel.send('full'); beat = setInterval(v.drop, 3000); return; }
       v.live = true; camStatus(); tell(); beat = setInterval(tell, 2000);
+    };
+    v.tell = tell;
+    channel.onmessage = ({ data }) => { // only viewers that proved the passcode get this far
+      if (cam === me && v.live && me.facing === 'user' && /^light:(on|off)$/.test(data)) setLight(data === 'light:on');
     };
     channel.onopen = opened; channel.onclose = v.drop;
     if (channel.readyState === 'open') opened();
@@ -339,6 +349,7 @@ function stopCamera() {
   [...me.viewers.values()].forEach((v) => v.drop());
   if (me.relay) me.relay.close();
   me.stream.getTracks().forEach((t) => t.stop());
+  $('dark').classList.remove('glow'); $('dark').hidden = true;
   cam = null; $('preview').srcObject = null;
   keepAwake(false); show('home');
 }
@@ -346,8 +357,22 @@ function stopCamera() {
 $('startCam').onclick = startCamera;
 $('stopCam').onclick = stopCamera;
 $('flip').onclick = flipCamera;
-$('darken').onclick = () => { $('dark').hidden = false; };
-$('dark').onclick = () => { $('dark').hidden = true; };
+// The screen lights the room, so the night light only helps the camera on the screen side.
+const lightState = () => cam.facing !== 'user' ? 'light:none' : $('dark').classList.contains('glow') ? 'light:on' : 'light:off';
+function setLight(on) {
+  $('dark').classList.toggle('glow', on);
+  $('dark').textContent = on ? 'Night light is on. Tap to show controls.' : 'Camera is on. Tap to show controls.';
+  $('dark').hidden = false;
+  tellAll();
+}
+function tellAll() { cam.viewers.forEach((v) => { if (v.live) v.tell(); }); }
+$('darken').onclick = () => setLight(false);
+$('glow').onclick = async () => {
+  const me = cam;
+  if (me.facing !== 'user') await flipCamera();
+  if (cam === me) setLight(true);
+};
+$('dark').onclick = () => { $('dark').classList.remove('glow'); $('dark').hidden = true; tellAll(); };
 $('newCode').onclick = () => {
   if (!confirm('Create a new passcode? Everyone watching is disconnected and the old passcode stops working.')) return;
   [...cam.viewers.values()].forEach((v) => v.drop());
@@ -382,7 +407,7 @@ function hangUp(me) {
   clearTimeout(me.retry);
   if (me.relay) me.relay.close();
   if (me.pc) me.pc.close();
-  me.relay = me.pc = null; me.up = false;
+  me.relay = me.pc = me.channel = null; me.up = false; $('light').hidden = true;
 }
 function redial(me, text) {
   if (view !== me) return;
@@ -414,7 +439,7 @@ async function dial(me) {
       redial(me, trusted ? 'Connection lost. Reconnecting…' : 'Found the camera, but the network blocked the video. Try both phones on the same Wi-Fi. Retrying…');
     }
   };
-  const channel = pc.createDataChannel('status');
+  const channel = me.channel = pc.createDataChannel('status');
   channel.onclose = () => { if (current()) redial(me, 'Camera disconnected. Reconnecting…'); };
   const receive = async (data) => {
     if (!current()) return;
@@ -428,6 +453,12 @@ async function dial(me) {
       return;
     }
     if (data === 'full') return redial(me, `${MAX_VIEWERS} phones are already watching. Retrying…`);
+    if (data.startsWith('light:')) {
+      me.light = data.slice(6);
+      $('light').hidden = me.light === 'none';
+      $('light').textContent = me.light === 'on' ? 'Turn light off' : 'Turn light on';
+      return;
+    }
     me.up = true; me.seen = true; me.lastMessage = Date.now();
     if (me.relay) { me.relay.close(); me.relay = null; } // introduction finished
     if (data === 'ok') { me.lastOk = Date.now(); me.silenced = false; $('viewStatus').textContent = 'Live'; }
@@ -506,6 +537,16 @@ setInterval(() => {
   $('level').style.transform = `scaleX(${level})`;
 }, 100);
 
+$('light').onclick = () => {
+  if (view.channel && view.channel.readyState === 'open') view.channel.send(view.light === 'on' ? 'light:off' : 'light:on');
+};
+const BOOST = [1, 2, 4]; // brightens a dim picture; it can't add light that isn't there
+let boost = 0;
+$('brighten').onclick = () => {
+  boost = (boost + 1) % BOOST.length;
+  $('remote').style.filter = boost ? `brightness(${BOOST[boost]})` : '';
+  $('brighten').textContent = boost ? `Brighten: ${BOOST[boost]}x` : 'Brighten';
+};
 $('silence').onclick = () => { view.silenced = true; $('alarm').hidden = true; };
 $('mute').onclick = () => {
   const v = $('remote');

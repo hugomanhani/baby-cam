@@ -7,6 +7,10 @@ Use one phone as a baby cam and watch from another. The whole app is `index.html
 
 Keep the page open on both phones, and keep them plugged in if you can.
 
+In a dark room, stand the camera phone with its screen facing the baby and tap **Night light**. The
+screen glows red, and you can switch it from the watching phone. Phone cameras can't see in total
+darkness.
+
 Video and audio are encrypted and go directly between the phones where possible, or through a
 relay that can't view them. The phones find each other through the public PeerJS server, which
 sees their network addresses but not the passcode, video or audio. Change `RELAY` in `index.html`
