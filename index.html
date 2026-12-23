@@ -36,6 +36,7 @@ p { margin:0; } .dim { color:var(--dim); }
 #code { font:700 34px ui-monospace, Menlo, monospace; letter-spacing:.06em; user-select:all; -webkit-user-select:all; }
 #meter { height:10px; margin-top:12px; border-radius:5px; background:#4a4038; overflow:hidden; }
 #level { height:100%; background:var(--amber); transform:scaleX(0); transform-origin:left; transition:transform .1s linear; }
+.diag { font-size:13px; margin-top:6px; overflow-wrap:anywhere; }
 #dark { position:fixed; inset:0; width:100%; min-height:0; border:0; border-radius:0; background:#000; color:#4d443c; font-weight:400; }
 #alarm { position:absolute; inset:0; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:20px; padding:24px;
   text-align:center; background:var(--red); font-size:24px; font-weight:700; }
@@ -57,7 +58,7 @@ p { margin:0; } .dim { color:var(--dim); }
 <section id="cam" class="live" hidden>
   <video id="preview" autoplay muted playsinline></video>
   <div class="bar top">
-    <p class="dim">Passcode</p><div id="code"></div><p id="camStatus" role="status"></p>
+    <p class="dim">Passcode</p><div id="code"></div><p id="camStatus" role="status"></p><p id="camDiag" class="dim diag"></p>
   </div>
   <div class="bar bottom">
     <p class="dim">Keep this page open and the phone plugged in.</p>
@@ -69,7 +70,7 @@ p { margin:0; } .dim { color:var(--dim); }
 
 <section id="view" class="live" hidden>
   <video id="remote" autoplay playsinline></video>
-  <div class="bar top"><p id="viewStatus" role="status"></p></div>
+  <div class="bar top"><p id="viewStatus" role="status"></p><p id="viewDiag" class="dim diag"></p></div>
   <div class="bar bottom">
     <p class="dim">Sound in the room</p><div id="meter"><div id="level"></div></div>
     <div class="row"><button id="mute">Mute</button><button id="stopView">Stop watching</button></div>
@@ -95,6 +96,11 @@ const ALARM_AFTER = 15000; // ms without a healthy signal from the camera
 const CODE_CHARS = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // 32 characters, no 0/O/1/I
 
 const $ = (id) => document.getElementById(id);
+// A short trail of connection steps, shown on screen so problems can be diagnosed from a screenshot.
+// It never includes the passcode or network addresses.
+const VERSION = 'v3';
+function trail(el, steps) { $(el).textContent = [VERSION, ...steps].join(' > '); }
+const routes = (sdp) => [...new Set([...sdp.matchAll(/ typ (\w+)/g)].map((m) => m[1]))].join('+') || 'none';
 const show = (id) => ['home', 'cam', 'view'].forEach((s) => { $(s).hidden = s !== id; });
 const store = {
   get(k) { try { return localStorage.getItem(k); } catch { return null; } },
@@ -152,7 +158,8 @@ function openRelay(id, token, { onOpen, onMessage, onClose }) {
     else if (m.type === 'ERROR') finish('lost');
     else onMessage(m);
   };
-  ws.onclose = ws.onerror = () => finish('lost');
+  ws.onerror = () => finish('lost');
+  ws.onclose = (e) => finish('lost ' + e.code);
   return {
     send(type, dst, payload) { if (ws.readyState === 1) ws.send(JSON.stringify({ type, dst, payload })); },
     close() { done = true; clearInterval(beat); clearTimeout(slow); clearTimeout(assume); ws.close(); },
@@ -224,11 +231,12 @@ async function goOnline() {
   const connect = () => {
     if (cam !== me || run !== me.run) return;
     me.relay = openRelay(secrets.id, token, {
-      onOpen: () => { me.online = true; camStatus(); },
+      onOpen: () => { me.online = true; camStatus(); trail('camDiag', ['server ok']); },
       onMessage: (m) => { if (m.type === 'OFFER') answerViewer(me, run, secrets.key, m).catch(() => {}); },
       onClose: (why) => {
         if (cam !== me || run !== me.run) return;
         me.online = false;
+        trail('camDiag', ['server ' + why]);
         camStatus(why === 'taken' ? 'This passcode is in use on another camera. Tap New passcode.' : 'No connection. Retrying…');
         setTimeout(connect, 4000);
       },
@@ -245,9 +253,13 @@ function camStatus(text) {
 }
 
 async function answerViewer(me, run, key, m) {
+  const steps = ['request received'];
+  const step = (t) => { steps.push(t); if (cam === me) trail('camDiag', steps); };
+  trail('camDiag', steps);
   // Ignore the request unless the viewer proves it has the passcode.
   const { connectionId: sid, sdp: { sdp: offer }, metadata } = m.payload;
-  if (!await proven(key, metadata.proof, 'offer', sid, offer)) return;
+  if (!await proven(key, metadata.proof, 'offer', sid, offer)) return step('passcode proof wrong');
+  step('routes there ' + routes(offer));
   if (cam !== me || run !== me.run || me.viewers.has(sid) || me.viewers.size >= MAX_VIEWERS * 2) return;
   const full = [...me.viewers.values()].filter((v) => !v.full).length >= MAX_VIEWERS;
 
@@ -258,7 +270,7 @@ async function answerViewer(me, run, key, m) {
   v.drop = () => { clearInterval(beat); clearTimeout(giveUp); pc.close(); if (me.viewers.delete(sid) && cam === me) camStatus(); };
   const giveUp = setTimeout(() => { if (!v.live) v.drop(); }, 30000);
   me.viewers.set(sid, v);
-  pc.onconnectionstatechange = () => { if (pc.connectionState === 'failed') v.drop(); };
+  pc.onconnectionstatechange = () => { step(pc.connectionState); if (pc.connectionState === 'failed') v.drop(); };
   pc.ondatachannel = ({ channel }) => {
     const tell = () => {
       const ok = !document.hidden && me.stream.getTracks().length === 2 &&
@@ -282,7 +294,8 @@ async function answerViewer(me, run, key, m) {
     const sdp = pc.localDescription.sdp;
     proof = await prove(key, 'answer', sid, offer, sdp);
     me.relay.send('ANSWER', m.src, { sdp: { type: 'answer', sdp }, type: 'data', connectionId: sid });
-  } catch (e) { v.drop(); }
+    step('replied, routes here ' + routes(sdp));
+  } catch (e) { step('error ' + e.name + ' ' + e.message); v.drop(); }
 }
 
 async function swapTrack(me, constraints) {
@@ -384,6 +397,8 @@ async function dial(me) {
   const attempt = me.attempt, current = () => view === me && me.attempt === attempt;
   const { id, key } = me.secrets, sid = 'dc_' + hex(random(16));
   let offer, answer, trusted = false;
+  const steps = [], step = (t) => { if (current()) { steps.push(t); trail('viewDiag', steps); } };
+  step('starting');
   const pc = me.pc = new RTCPeerConnection({ iceServers: ICE });
   me.dialed = Date.now();
   pc.addTransceiver('video', { direction: 'recvonly' });
@@ -393,7 +408,12 @@ async function dial(me) {
     stream.addTrack(track);
     if (stream.getTracks().length === 2 && trusted && current()) playRemote(stream);
   };
-  pc.onconnectionstatechange = () => { if (current() && pc.connectionState === 'failed') redial(me, 'Connection lost. Reconnecting…'); };
+  pc.onconnectionstatechange = () => {
+    step(pc.connectionState);
+    if (current() && pc.connectionState === 'failed') {
+      redial(me, trusted ? 'Connection lost. Reconnecting…' : 'Found the camera, but the network blocked the video. Try both phones on the same Wi-Fi. Retrying…');
+    }
+  };
   const channel = pc.createDataChannel('status');
   channel.onclose = () => { if (current()) redial(me, 'Camera disconnected. Reconnecting…'); };
   const receive = async (data) => {
@@ -420,24 +440,27 @@ async function dial(me) {
     await gathered(pc);
     if (!current()) return;
     offer = pc.localDescription.sdp;
+    step('routes here ' + routes(offer));
     const proof = await prove(key, 'offer', sid, offer);
     if (!current()) return;
     me.relay = openRelay('viewer-' + hex(random(16)), hex(random(8)), {
-      onOpen: () => me.relay.send('OFFER', id, {
+      onOpen: () => { step('server ok, asked camera'); me.relay.send('OFFER', id, {
         sdp: { type: 'offer', sdp: offer }, type: 'data', connectionId: sid, label: 'status', serialization: 'raw', metadata: { proof },
-      }),
+      }); },
       onMessage: async (m) => {
         if (!current()) return;
         if (m.type === 'EXPIRE') return redial(me, 'Camera not found. Check the passcode and that the camera is on. Retrying…');
         if (m.type !== 'ANSWER' || answer || m.payload.connectionId !== sid) return;
         try {
           answer = m.payload.sdp.sdp;
+          step('camera replied, routes there ' + routes(answer));
+          $('viewStatus').textContent = 'Found the camera. Starting video…';
           await pc.setRemoteDescription({ type: 'answer', sdp: answer });
-        } catch {}
+        } catch (e) { step('error ' + e.name + ' ' + e.message); }
       },
-      onClose: () => { if (current() && !me.up) redial(me, 'No connection. Retrying…'); },
+      onClose: (why) => { step('server ' + why); if (current() && !me.up) redial(me, 'No connection. Retrying…'); },
     });
-  } catch { if (current()) redial(me, 'Could not connect. Retrying…'); }
+  } catch (e) { step('error ' + e.name + ' ' + e.message); if (current()) redial(me, 'Could not connect. Retrying…'); }
 }
 
 async function playRemote(stream) {
