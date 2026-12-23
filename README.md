@@ -8,7 +8,8 @@ Use one phone as a baby cam and watch from another. The whole app is `index.html
 Keep the page open on both phones, and keep them plugged in if you can.
 
 Video and audio are encrypted and go directly between the phones where possible, or through a
-relay that can't view them. The phones find each other through the public PeerJS server; change
-`RELAY` in `index.html` to use your own. The page must be served over `https://`.
+relay that can't view them. The phones find each other through the public PeerJS server, which
+sees their network addresses but not the passcode, video or audio. Change `RELAY` in `index.html`
+to use your own. The page must be served over `https://`.
 
 This is not a safety device. Don't use it as your only way of checking on a baby.

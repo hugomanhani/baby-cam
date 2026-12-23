@@ -79,8 +79,10 @@ p { margin:0; } .dim { color:var(--dim); }
 
 <script>
 'use strict';
-// The relay only introduces the two phones. Everything sent through it is encrypted
-// with a key derived from the passcode, and video/audio never go through it.
+// The relay only introduces the two phones. It sees their network addresses, but never the
+// passcode, video or audio. Each phone proves to the other that it knows the passcode, and the
+// proof covers the call's encryption fingerprints, so the relay can't slip in another device.
+// It only passes on genuine WebRTC offers and answers, so those are sent in PeerJS's own format.
 // It is the public PeerJS server; run your own with `npx peer --port 9000`.
 const RELAY = 'wss://0.peerjs.com/peerjs';
 const ICE = [
@@ -99,7 +101,7 @@ const store = {
   set(k, v) { try { localStorage.setItem(k, v); } catch {} },
 };
 
-/* ---------- Passcode and encryption ---------- */
+/* ---------- Passcode and proofs ---------- */
 const enc = new TextEncoder();
 const hex = (bytes) => [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
 const random = (n) => crypto.getRandomValues(new Uint8Array(n));
@@ -108,50 +110,52 @@ const cleanCode = (s) => s.toUpperCase().replace(/[^0-9A-Z]/g, '');
 const validCode = (c) => c.length === 8 && [...c].every((ch) => CODE_CHARS.includes(ch));
 const prettyCode = (c) => c.slice(0, 4) + '-' + c.slice(4);
 
-// One slow hash gives both the camera's address on the relay and the encryption key.
+// One slow hash gives both the camera's address on the relay and the key for proofs.
 async function deriveSecrets(code) {
   const base = await crypto.subtle.importKey('raw', enc.encode(code), 'PBKDF2', false, ['deriveBits']);
   const bits = new Uint8Array(await crypto.subtle.deriveBits(
     { name: 'PBKDF2', hash: 'SHA-512', salt: enc.encode('baby-cam-v1'), iterations: 300000 }, base, 512));
   return {
     id: 'babycam-' + hex(bits.slice(0, 16)),
-    key: await crypto.subtle.importKey('raw', bits.slice(32), 'AES-GCM', false, ['encrypt', 'decrypt']),
+    key: await crypto.subtle.importKey('raw', bits.slice(32), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']),
   };
 }
-async function seal(key, label, text) {
-  const iv = random(12);
-  const data = await crypto.subtle.encrypt({ name: 'AES-GCM', iv, additionalData: enc.encode(label) }, key, enc.encode(text));
-  return { iv: hex(iv), data: hex(new Uint8Array(data)) };
-}
-async function unseal(key, label, box) {
-  const un = (h) => Uint8Array.from(h.match(/../g), (x) => parseInt(x, 16));
-  return new TextDecoder().decode(await crypto.subtle.decrypt(
-    { name: 'AES-GCM', iv: un(box.iv), additionalData: enc.encode(label) }, key, un(box.data)));
+const proofText = (parts) => enc.encode(JSON.stringify(parts));
+const prove = async (key, ...parts) => hex(new Uint8Array(await crypto.subtle.sign('HMAC', key, proofText(parts))));
+async function proven(key, proof, ...parts) {
+  if (!/^[0-9a-f]{64}$/.test(proof)) return false;
+  return crypto.subtle.verify('HMAC', key, Uint8Array.from(proof.match(/../g), (x) => parseInt(x, 16)), proofText(parts));
 }
 
 /* ---------- Relay ---------- */
 function openRelay(id, token, { onOpen, onMessage, onClose }) {
   const ws = new WebSocket(`${RELAY}?key=peerjs&id=${id}&token=${token}&version=1.5.4`);
-  let beat, done = false;
+  let beat, assume, open = false, done = false;
   const finish = (reason) => {
     if (done) return;
-    done = true; clearInterval(beat); clearTimeout(slow); ws.close(); onClose(reason);
+    done = true; clearInterval(beat); clearTimeout(slow); clearTimeout(assume); ws.close(); onClose(reason);
   };
   const slow = setTimeout(() => finish('timeout'), 12000);
+  const ready = () => {
+    if (open || done) return;
+    open = true; clearTimeout(slow); clearTimeout(assume);
+    beat = setInterval(() => { if (ws.readyState === 1) ws.send('{"type":"HEARTBEAT"}'); }, 5000);
+    onOpen();
+  };
+  // The server sends no OPEN when a phone returns before its old connection has expired.
+  ws.onopen = () => { assume = setTimeout(ready, 3000); };
   ws.onmessage = (e) => {
     if (done) return;
     let m; try { m = JSON.parse(e.data); } catch { return; }
-    if (m.type === 'OPEN') {
-      clearTimeout(slow);
-      beat = setInterval(() => { if (ws.readyState === 1) ws.send('{"type":"HEARTBEAT"}'); }, 5000);
-      onOpen();
-    } else if (m.type === 'ID-TAKEN') finish('taken');
+    if (m.type === 'OPEN') ready();
+    else if (m.type === 'ID-TAKEN') finish('taken');
+    else if (m.type === 'ERROR') finish('lost');
     else onMessage(m);
   };
   ws.onclose = ws.onerror = () => finish('lost');
   return {
     send(type, dst, payload) { if (ws.readyState === 1) ws.send(JSON.stringify({ type, dst, payload })); },
-    close() { done = true; clearInterval(beat); clearTimeout(slow); ws.close(); },
+    close() { done = true; clearInterval(beat); clearTimeout(slow); clearTimeout(assume); ws.close(); },
   };
 }
 // Collect network routes before sending, so each side sends just one message.
@@ -241,13 +245,15 @@ function camStatus(text) {
 }
 
 async function answerViewer(me, run, key, m) {
-  // Decryption fails, and the request is ignored, unless the viewer has the passcode.
-  const { sid, sdp } = JSON.parse(await unseal(key, 'offer', m.payload));
-  if (cam !== me || run !== me.run || me.viewers.has(sid)) return;
-  if (me.viewers.size >= MAX_VIEWERS) return me.relay.send('ANSWER', m.src, await seal(key, 'answer' + sid, '{"full":true}'));
+  // Ignore the request unless the viewer proves it has the passcode.
+  const { connectionId: sid, sdp: { sdp: offer }, metadata } = m.payload;
+  if (!await proven(key, metadata.proof, 'offer', sid, offer)) return;
+  if (cam !== me || run !== me.run || me.viewers.has(sid) || me.viewers.size >= MAX_VIEWERS * 2) return;
+  const full = [...me.viewers.values()].filter((v) => !v.full).length >= MAX_VIEWERS;
 
+  let proof;
   const pc = new RTCPeerConnection({ iceServers: ICE });
-  const v = { pc, live: false };
+  const v = { pc, live: false, full };
   let beat;
   v.drop = () => { clearInterval(beat); clearTimeout(giveUp); pc.close(); if (me.viewers.delete(sid) && cam === me) camStatus(); };
   const giveUp = setTimeout(() => { if (!v.live) v.drop(); }, 30000);
@@ -259,16 +265,23 @@ async function answerViewer(me, run, key, m) {
         me.stream.getTracks().every((t) => t.readyState === 'live' && !t.muted);
       if (channel.readyState === 'open') channel.send(ok ? 'ok' : 'paused');
     };
-    const opened = () => { if (v.live) return; v.live = true; camStatus(); tell(); beat = setInterval(tell, 2000); };
+    const opened = () => {
+      if (v.live || beat) return;
+      channel.send('proof:' + proof);
+      if (full) { channel.send('full'); beat = setInterval(v.drop, 3000); return; }
+      v.live = true; camStatus(); tell(); beat = setInterval(tell, 2000);
+    };
     channel.onopen = opened; channel.onclose = v.drop;
     if (channel.readyState === 'open') opened();
   };
   try {
-    await pc.setRemoteDescription({ type: 'offer', sdp });
-    me.stream.getTracks().forEach((t) => pc.addTrack(t, me.stream));
+    await pc.setRemoteDescription({ type: 'offer', sdp: offer });
+    if (!full) me.stream.getTracks().forEach((t) => pc.addTrack(t, me.stream));
     await pc.setLocalDescription(await pc.createAnswer());
     await gathered(pc);
-    me.relay.send('ANSWER', m.src, await seal(key, 'answer' + sid, JSON.stringify({ sdp: pc.localDescription.sdp })));
+    const sdp = pc.localDescription.sdp;
+    proof = await prove(key, 'answer', sid, offer, sdp);
+    me.relay.send('ANSWER', m.src, { sdp: { type: 'answer', sdp }, type: 'data', connectionId: sid });
   } catch (e) { v.drop(); }
 }
 
@@ -369,7 +382,8 @@ async function dial(me) {
   if (view !== me) return;
   hangUp(me);
   const attempt = me.attempt, current = () => view === me && me.attempt === attempt;
-  const { id, key } = me.secrets, sid = hex(random(16));
+  const { id, key } = me.secrets, sid = 'dc_' + hex(random(16));
+  let offer, answer, trusted = false;
   const pc = me.pc = new RTCPeerConnection({ iceServers: ICE });
   me.dialed = Date.now();
   pc.addTransceiver('video', { direction: 'recvonly' });
@@ -377,35 +391,48 @@ async function dial(me) {
   const stream = new MediaStream();
   pc.ontrack = ({ track }) => {
     stream.addTrack(track);
-    if (stream.getTracks().length === 2 && current()) playRemote(stream);
+    if (stream.getTracks().length === 2 && trusted && current()) playRemote(stream);
   };
   pc.onconnectionstatechange = () => { if (current() && pc.connectionState === 'failed') redial(me, 'Connection lost. Reconnecting…'); };
   const channel = pc.createDataChannel('status');
   channel.onclose = () => { if (current()) redial(me, 'Camera disconnected. Reconnecting…'); };
-  channel.onmessage = ({ data }) => {
+  const receive = async (data) => {
     if (!current()) return;
+    if (!trusted) {
+      // The first message must prove that this is our camera. Show nothing until it does.
+      const ok = data.startsWith('proof:') && await proven(key, data.slice(6), 'answer', sid, offer, answer);
+      if (!current()) return;
+      if (!ok) return redial(me, 'Could not verify the camera. Retrying…');
+      trusted = true;
+      if (stream.getTracks().length === 2) playRemote(stream);
+      return;
+    }
+    if (data === 'full') return redial(me, `${MAX_VIEWERS} phones are already watching. Retrying…`);
     me.up = true; me.seen = true; me.lastMessage = Date.now();
     if (me.relay) { me.relay.close(); me.relay = null; } // introduction finished
     if (data === 'ok') { me.lastOk = Date.now(); me.silenced = false; $('viewStatus').textContent = 'Live'; }
     else { me.lastOk = me.lastOk || Date.now(); $('viewStatus').textContent = 'Camera paused. Check that Baby Cam is open on the other phone.'; }
   };
+  let queue = Promise.resolve(); // handle messages in order, since checking the proof takes a moment
+  channel.onmessage = ({ data }) => { queue = queue.then(() => receive(data)).catch(() => {}); };
   try {
     await pc.setLocalDescription(await pc.createOffer());
     await gathered(pc);
     if (!current()) return;
-    const offer = await seal(key, 'offer', JSON.stringify({ sid, sdp: pc.localDescription.sdp }));
+    offer = pc.localDescription.sdp;
+    const proof = await prove(key, 'offer', sid, offer);
     if (!current()) return;
     me.relay = openRelay('viewer-' + hex(random(16)), hex(random(8)), {
-      onOpen: () => me.relay.send('OFFER', id, offer),
+      onOpen: () => me.relay.send('OFFER', id, {
+        sdp: { type: 'offer', sdp: offer }, type: 'data', connectionId: sid, label: 'status', serialization: 'raw', metadata: { proof },
+      }),
       onMessage: async (m) => {
         if (!current()) return;
         if (m.type === 'EXPIRE') return redial(me, 'Camera not found. Check the passcode and that the camera is on. Retrying…');
-        if (m.type !== 'ANSWER') return;
+        if (m.type !== 'ANSWER' || answer || m.payload.connectionId !== sid) return;
         try {
-          const a = JSON.parse(await unseal(key, 'answer' + sid, m.payload));
-          if (!current()) return;
-          if (a.full) return redial(me, `${MAX_VIEWERS} phones are already watching. Retrying…`);
-          await pc.setRemoteDescription({ type: 'answer', sdp: a.sdp });
+          answer = m.payload.sdp.sdp;
+          await pc.setRemoteDescription({ type: 'answer', sdp: answer });
         } catch {}
       },
       onClose: () => { if (current() && !me.up) redial(me, 'No connection. Retrying…'); },
