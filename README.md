@@ -11,6 +11,9 @@ In a dark room, stand the camera phone with its screen facing the baby and tap *
 screen glows red, and you can switch it from the watching phone. Phone cameras can't see in total
 darkness.
 
+**White noise** plays on the camera phone, with a volume and timer, and can be switched on and off from
+the watching phone. Keep it quiet and the phone well away from the baby.
+
 Video and audio are encrypted and go directly between the phones where possible, or through a
 relay that can't view them. The phones find each other through the public PeerJS server, which
 sees their network addresses but not the passcode, video or audio. Change `RELAY` in `index.html`

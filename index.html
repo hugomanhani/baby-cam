@@ -33,6 +33,11 @@ p { margin:0; } .dim { color:var(--dim); }
 .top { top:0; padding-top:calc(16px + env(safe-area-inset-top)); }
 .bottom { bottom:0; padding-bottom:calc(16px + env(safe-area-inset-bottom)); }
 .row { display:flex; gap:10px; margin-top:12px; } .row button { flex:1; padding:0 8px; }
+#noisePanel { background:var(--bg); }
+#noisePanel label { display:block; margin-top:14px; }
+#noisePanel input, #noisePanel select { width:100%; min-height:44px; accent-color:var(--amber); }
+#noisePanel select { padding:0 12px; font:inherit; color:inherit; background:var(--panel); border:1px solid var(--line); border-radius:14px; }
+button[aria-pressed=true] { background:var(--amber); border-color:var(--amber); color:#221507; }
 #code { font:700 34px ui-monospace, Menlo, monospace; letter-spacing:.06em; user-select:all; -webkit-user-select:all; }
 #meter { height:10px; margin-top:12px; border-radius:5px; background:#4a4038; overflow:hidden; }
 #level { height:100%; background:var(--amber); transform:scaleX(0); transform-origin:left; transition:transform .1s linear; }
@@ -64,9 +69,17 @@ p { margin:0; } .dim { color:var(--dim); }
   </div>
   <div class="bar bottom">
     <p class="dim">Keep this page open and the phone plugged in.</p>
-    <div class="row"><button id="share" class="primary">Share link</button><button id="glow">Night light</button></div>
-    <div class="row"><button id="darken">Darken screen</button><button id="flip">Flip camera</button></div>
-    <div class="row"><button id="newCode">New passcode</button><button id="stopCam">Stop</button></div>
+    <div class="row"><button id="share" class="primary">Share link</button><button id="newCode">New passcode</button></div>
+    <div class="row"><button id="glow">Night light</button><button id="noiseOpen">Noise</button><button id="darken">Darken</button></div>
+    <div class="row"><button id="flip">Flip camera</button><button id="stopCam">Stop</button></div>
+  </div>
+  <div id="noisePanel" class="bar bottom" role="group" aria-label="White noise" hidden>
+    <p id="noiseStatus" role="status">White noise is off.</p>
+    <div class="row" id="noiseKinds"><button data-kind="white">White</button><button data-kind="soft">Soft</button><button data-kind="deep">Deep</button><button data-kind="waves">Waves</button></div>
+    <label>Volume <input id="noiseVolume" type="range" min="5" max="100" value="30"></label>
+    <label>Play for <select id="noiseTimer"><option value="0">Until I turn it off</option><option value="30">30 minutes</option><option value="60">1 hour</option><option value="120">2 hours</option></select></label>
+    <p class="dim diag">Keep it quiet, and the phone well away from the baby. Check that you can still hear the room on the other phone.</p>
+    <div class="row"><button id="noiseOff">Turn off</button><button id="noiseClose">Done</button></div>
   </div>
   <button id="dark" hidden>Camera is on. Tap to show controls.</button>
 </section>
@@ -76,8 +89,8 @@ p { margin:0; } .dim { color:var(--dim); }
   <div class="bar top"><p id="viewStatus" role="status"></p><p id="viewDiag" class="dim diag"></p></div>
   <div class="bar bottom">
     <p class="dim">Sound in the room</p><div id="meter"><div id="level"></div></div>
-    <div class="row"><button id="light" hidden>Turn light on</button><button id="brighten">Brighten</button></div>
-    <div class="row"><button id="mute">Mute</button><button id="stopView">Stop watching</button></div>
+    <div class="row"><button id="light" hidden>Turn light on</button><button id="noiseRemote" hidden>Turn noise on</button></div>
+    <div class="row"><button id="brighten">Brighten</button><button id="mute">Mute</button><button id="stopView">Stop</button></div>
   </div>
   <div id="alarm" role="alert" hidden><span id="alarmText"></span><button id="silence">Silence alarm</button></div>
 </section>
@@ -102,7 +115,7 @@ const CODE_CHARS = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // 32 characters, no 0/O/
 const $ = (id) => document.getElementById(id);
 // A short trail of connection steps, shown on screen so problems can be diagnosed from a screenshot.
 // It never includes the passcode or network addresses.
-const VERSION = 'v4';
+const VERSION = 'v5';
 function trail(el, steps) { $(el).textContent = [VERSION, ...steps].join(' > '); }
 const routes = (sdp) => [...new Set([...sdp.matchAll(/ typ (\w+)/g)].map((m) => m[1]))].join('+') || 'none';
 const show = (id) => ['home', 'cam', 'view'].forEach((s) => { $(s).hidden = s !== id; });
@@ -198,7 +211,8 @@ document.addEventListener('visibilitychange', () => {
 /* ---------- Camera phone ---------- */
 let cam = null;
 // Noise suppression is off because it can treat crying as background noise.
-const AUDIO = { echoCancellation: false, noiseSuppression: false, autoGainControl: true };
+// Echo cancellation is on only while white noise plays, to keep it from drowning out the baby.
+const audioWant = (echo) => ({ echoCancellation: echo, noiseSuppression: false, autoGainControl: true });
 const videoWant = (facing) => ({ facingMode: facing, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 24, max: 30 } });
 const getMedia = (c) => navigator.mediaDevices.getUserMedia(c);
 
@@ -211,9 +225,10 @@ function mediaError(e) {
 
 async function startCamera() {
   $('homeMsg').textContent = ''; $('startCam').disabled = true;
+  wakeAudio(); // must start from a tap, so white noise can be turned on remotely later
   try {
-    const stream = await getMedia({ audio: AUDIO, video: videoWant('environment') });
-    cam = { stream, facing: 'environment', viewers: new Map(), relay: null, run: 0, busy: false };
+    const stream = await getMedia({ audio: audioWant(false), video: videoWant('environment') });
+    cam = { stream, facing: 'environment', viewers: new Map(), relay: null, run: 0, busy: false, echo: false };
     $('preview').srcObject = stream;
     show('cam'); keepAwake(true); goOnline();
   } catch (e) { $('homeMsg').textContent = mediaError(e); }
@@ -282,6 +297,7 @@ async function answerViewer(me, run, key, m) {
       if (channel.readyState !== 'open') return;
       channel.send(ok ? 'ok' : 'paused');
       channel.send(lightState());
+      channel.send(noise ? 'noise:on' : 'noise:off');
     };
     const opened = () => {
       if (v.live || beat) return;
@@ -291,7 +307,10 @@ async function answerViewer(me, run, key, m) {
     };
     v.tell = tell;
     channel.onmessage = ({ data }) => { // only viewers that proved the passcode get this far
-      if (cam === me && v.live && me.facing === 'user' && /^light:(on|off)$/.test(data)) setLight(data === 'light:on');
+      if (cam !== me || !v.live) return;
+      if (me.facing === 'user' && /^light:(on|off)$/.test(data)) setLight(data === 'light:on');
+      if (data === 'noise:on' && !noise) startNoise(noiseKind);
+      if (data === 'noise:off') stopNoise();
     };
     channel.onopen = opened; channel.onclose = v.drop;
     if (channel.readyState === 'open') opened();
@@ -337,15 +356,17 @@ async function reviveCamera() {
   const dead = (kind) => !me.stream.getTracks().some((t) => t.kind === kind && t.readyState === 'live');
   try {
     if (dead('video')) await swapTrack(me, { video: videoWant(me.facing) });
-    if (dead('audio')) await swapTrack(me, { audio: AUDIO });
+    const echo = !!noise;
+    if (dead('audio') || me.echo !== echo) { await swapTrack(me, { audio: audioWant(echo) }); me.echo = echo; }
     $('preview').play().catch(() => {});
   } catch (e) { if (cam === me) camStatus(mediaError(e)); }
   me.busy = false;
 }
-setInterval(() => { if (cam && !document.hidden) reviveCamera(); }, 5000);
+setInterval(() => { if (cam && !document.hidden) { reviveCamera(); if (noise) audio.resume(); } }, 5000);
 
 function stopCamera() {
   const me = cam;
+  stopNoise(); $('noisePanel').hidden = true;
   [...me.viewers.values()].forEach((v) => v.drop());
   if (me.relay) me.relay.close();
   me.stream.getTracks().forEach((t) => t.stop());
@@ -386,13 +407,98 @@ $('share').onclick = async () => {
   } catch (e) { if (e.name !== 'AbortError') camStatus('Could not share. Read out the passcode instead.'); }
 };
 
+/* ---------- White noise (made on the camera phone, so it needs no connection) ---------- */
+let audio = null;
+function wakeAudio() {
+  audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+  audio.resume().catch(() => {});
+}
+const NOISES = { white: 'White', soft: 'Soft', deep: 'Deep', waves: 'Waves' };
+const noiseBuffers = {};
+let noise = null;
+let noiseKind = NOISES[store.get('noiseKind')] ? store.get('noiseKind') : 'soft';
+$('noiseVolume').value = store.get('noiseVolume') || 30;
+
+function noiseBuffer(kind) {
+  if (noiseBuffers[kind]) return noiseBuffers[kind];
+  const rate = audio.sampleRate, n = rate * 16, fade = rate;
+  const raw = new Float32Array(n + fade);
+  let a = 0, b = 0, c = 0, d = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const w = Math.random() * 2 - 1;
+    if (kind === 'white') raw[i] = w;
+    else if (kind === 'deep') raw[i] = d = 0.98 * d + 0.1 * w; // brown noise
+    else { // pink noise
+      a = 0.99765 * a + 0.099046 * w; b = 0.963 * b + 0.2965164 * w; c = 0.57 * c + 1.0526913 * w;
+      raw[i] = a + b + c + 0.1848 * w;
+      if (kind === 'waves') raw[i] *= 0.2 + 0.8 * Math.sin(Math.PI * i / (rate * 8)) ** 2; // one wave every 8 seconds
+    }
+  }
+  const buffer = audio.createBuffer(1, n, rate), out = buffer.getChannelData(0);
+  let power = 0;
+  for (let i = 0; i < n; i++) {
+    const t = i / fade; // blend the end into the start so the loop has no click
+    out[i] = t < 1 ? raw[i] * Math.sqrt(t) + raw[n + i] * Math.sqrt(1 - t) : raw[i];
+    power += out[i] ** 2;
+  }
+  const scale = 0.2 / Math.sqrt(power / n); // same loudness for every sound
+  for (let i = 0; i < n; i++) out[i] = Math.max(-1, Math.min(1, out[i] * scale));
+  return noiseBuffers[kind] = buffer;
+}
+const noiseGain = () => ($('noiseVolume').value / 100) ** 2;
+function fadeOut(old, seconds) {
+  clearTimeout(old.timer);
+  old.gain.gain.cancelScheduledValues(audio.currentTime);
+  old.gain.gain.setTargetAtTime(0, audio.currentTime, seconds / 4);
+  old.source.stop(audio.currentTime + seconds);
+}
+function startNoise(kind) {
+  wakeAudio();
+  if (noise) fadeOut(noise, 1);
+  const source = audio.createBufferSource(), gain = audio.createGain();
+  source.buffer = noiseBuffer(kind); source.loop = true;
+  gain.gain.value = 0;
+  gain.gain.setTargetAtTime(noiseGain(), audio.currentTime, 0.3);
+  source.connect(gain).connect(audio.destination);
+  source.start();
+  noise = { source, gain };
+  noiseKind = kind; store.set('noiseKind', kind);
+  setNoiseTimer();
+  noiseChanged();
+}
+function stopNoise(seconds = 1) {
+  if (!noise) return;
+  fadeOut(noise, seconds);
+  noise = null;
+  noiseChanged();
+}
+function setNoiseTimer() {
+  if (!noise) return;
+  clearTimeout(noise.timer);
+  const minutes = Number($('noiseTimer').value);
+  if (minutes) noise.timer = setTimeout(() => stopNoise(20), minutes * 60000);
+}
+function noiseChanged() {
+  $('noiseStatus').textContent = noise ? `Playing: ${NOISES[noiseKind]}` : 'White noise is off.';
+  $('noiseOpen').setAttribute('aria-pressed', !!noise);
+  document.querySelectorAll('#noiseKinds button').forEach((b) => b.setAttribute('aria-pressed', !!noise && b.dataset.kind === noiseKind));
+  if (cam) { tellAll(); reviveCamera(); } // also switches echo cancellation
+}
+$('noiseOpen').onclick = () => { $('noisePanel').hidden = false; };
+$('noiseClose').onclick = () => { $('noisePanel').hidden = true; };
+$('noiseOff').onclick = () => stopNoise();
+$('noiseKinds').onclick = (e) => { if (e.target.dataset.kind) startNoise(e.target.dataset.kind); };
+$('noiseTimer').onchange = setNoiseTimer;
+$('noiseVolume').oninput = () => {
+  store.set('noiseVolume', $('noiseVolume').value);
+  if (noise) noise.gain.gain.setTargetAtTime(noiseGain(), audio.currentTime, 0.05);
+};
+
 /* ---------- Watching phone ---------- */
 let view = null;
-let audio = null;
 
 async function startViewing(code) {
-  audio = audio || new (window.AudioContext || window.webkitAudioContext)(); // must start from a tap
-  audio.resume();
+  wakeAudio(); // must start from a tap
   const me = view = { code, lastOk: 0, seen: false, silenced: false, attempt: 0 };
   $('remote').muted = false; $('mute').textContent = 'Mute';
   $('viewStatus').textContent = 'Connecting…';
@@ -407,7 +513,7 @@ function hangUp(me) {
   clearTimeout(me.retry);
   if (me.relay) me.relay.close();
   if (me.pc) me.pc.close();
-  me.relay = me.pc = me.channel = null; me.up = false; $('light').hidden = true;
+  me.relay = me.pc = me.channel = null; me.up = false; $('light').hidden = $('noiseRemote').hidden = true;
 }
 function redial(me, text) {
   if (view !== me) return;
@@ -459,6 +565,13 @@ async function dial(me) {
       $('light').textContent = me.light === 'on' ? 'Turn light off' : 'Turn light on';
       return;
     }
+    if (data.startsWith('noise:')) {
+      me.noise = data === 'noise:on';
+      $('noiseRemote').hidden = false;
+      $('noiseRemote').textContent = me.noise ? 'Turn noise off' : 'Turn noise on';
+      return;
+    }
+    if (data !== 'ok' && data !== 'paused') return;
     me.up = true; me.seen = true; me.lastMessage = Date.now();
     if (me.relay) { me.relay.close(); me.relay = null; } // introduction finished
     if (data === 'ok') { me.lastOk = Date.now(); me.silenced = false; $('viewStatus').textContent = 'Live'; }
@@ -504,7 +617,7 @@ async function playRemote(stream) {
   try { await video.play(); }
   catch (e) {
     if (e.name !== 'NotAllowedError') return;
-    video.muted = true; $('mute').textContent = 'Turn sound on';
+    video.muted = true; $('mute').textContent = 'Unmute';
     video.play().catch(() => {});
   }
 }
@@ -540,6 +653,9 @@ setInterval(() => {
 $('light').onclick = () => {
   if (view.channel && view.channel.readyState === 'open') view.channel.send(view.light === 'on' ? 'light:off' : 'light:on');
 };
+$('noiseRemote').onclick = () => {
+  if (view.channel && view.channel.readyState === 'open') view.channel.send(view.noise ? 'noise:off' : 'noise:on');
+};
 const BOOST = [1, 2, 4]; // brightens a dim picture; it can't add light that isn't there
 let boost = 0;
 $('brighten').onclick = () => {
@@ -550,7 +666,7 @@ $('brighten').onclick = () => {
 $('silence').onclick = () => { view.silenced = true; $('alarm').hidden = true; };
 $('mute').onclick = () => {
   const v = $('remote');
-  v.muted = !v.muted; $('mute').textContent = v.muted ? 'Turn sound on' : 'Mute';
+  v.muted = !v.muted; $('mute').textContent = v.muted ? 'Unmute' : 'Mute';
   audio.resume(); v.play().catch(() => {});
 };
 $('stopView').onclick = () => {
