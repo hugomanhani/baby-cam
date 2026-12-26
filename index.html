@@ -28,7 +28,7 @@ p { margin:0; } .dim { color:var(--dim); }
 #codeInput { width:100%; min-height:60px; border:1px solid var(--line); border-radius:14px; background:var(--panel); text-align:center;
   font:600 26px ui-monospace, Menlo, monospace; letter-spacing:.1em; text-transform:uppercase; }
 .live { position:fixed; inset:0; background:#000; }
-.live video { width:100%; height:100%; object-fit:contain; }
+.live video, .live canvas { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
 .bar { position:absolute; left:0; right:0; padding:16px; background:rgba(20,17,15,.86); }
 .top { top:0; padding-top:calc(16px + env(safe-area-inset-top)); }
 .bottom { bottom:0; padding-bottom:calc(16px + env(safe-area-inset-bottom)); }
@@ -64,14 +64,15 @@ button[aria-pressed=true] { background:var(--amber); border-color:var(--amber); 
 
 <section id="cam" class="live" hidden>
   <video id="preview" autoplay muted playsinline></video>
+  <div id="nightView"></div>
   <div class="bar top">
-    <p class="dim">Passcode</p><div id="code"></div><p id="camStatus" role="status"></p><p id="camDiag" class="dim diag"></p>
+    <p class="dim">Passcode</p><div id="code"></div><p id="camStatus" role="status"></p><p id="eyeStatus" class="dim diag"></p><p id="camDiag" class="dim diag"></p>
   </div>
   <div class="bar bottom">
     <p class="dim">Keep this page open and the phone plugged in.</p>
     <div class="row"><button id="share" class="primary">Share link</button><button id="newCode">New passcode</button></div>
     <div class="row"><button id="glow">Night light</button><button id="noiseOpen">Noise</button><button id="darken">Darken</button></div>
-    <div class="row"><button id="flip">Flip camera</button><button id="stopCam">Stop</button></div>
+    <div class="row"><button id="eye">View: Auto</button><button id="flip">Flip</button><button id="stopCam">Stop</button></div>
   </div>
   <div id="noisePanel" class="bar bottom" role="group" aria-label="White noise" hidden>
     <p id="noiseStatus" role="status">White noise is off.</p>
@@ -90,7 +91,8 @@ button[aria-pressed=true] { background:var(--amber); border-color:var(--amber); 
   <div class="bar bottom">
     <p class="dim">Sound in the room</p><div id="meter"><div id="level"></div></div>
     <div class="row"><button id="light" hidden>Turn light on</button><button id="noiseRemote" hidden>Turn noise on</button></div>
-    <div class="row"><button id="brighten">Brighten</button><button id="mute">Mute</button><button id="stopView">Stop</button></div>
+    <div class="row"><button id="eyeRemote" hidden>View: Auto</button><button id="brighten">Brighten</button></div>
+    <div class="row"><button id="mute">Mute</button><button id="stopView">Stop</button></div>
   </div>
   <div id="alarm" role="alert" hidden><span id="alarmText"></span><button id="silence">Silence alarm</button></div>
 </section>
@@ -115,7 +117,7 @@ const CODE_CHARS = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ'; // 32 characters, no 0/O/
 const $ = (id) => document.getElementById(id);
 // A short trail of connection steps, shown on screen so problems can be diagnosed from a screenshot.
 // It never includes the passcode or network addresses.
-const VERSION = 'v5';
+const VERSION = 'v6';
 function trail(el, steps) { $(el).textContent = [VERSION, ...steps].join(' > '); }
 const routes = (sdp) => [...new Set([...sdp.matchAll(/ typ (\w+)/g)].map((m) => m[1]))].join('+') || 'none';
 const show = (id) => ['home', 'cam', 'view'].forEach((s) => { $(s).hidden = s !== id; });
@@ -228,9 +230,9 @@ async function startCamera() {
   wakeAudio(); // must start from a tap, so white noise can be turned on remotely later
   try {
     const stream = await getMedia({ audio: audioWant(false), video: videoWant('environment') });
-    cam = { stream, facing: 'environment', viewers: new Map(), relay: null, run: 0, busy: false, echo: false };
+    cam = { stream, facing: 'environment', viewers: new Map(), relay: null, run: 0, busy: false, echo: false, lastFrame: 0, eye: newEye() };
     $('preview').srcObject = stream;
-    show('cam'); keepAwake(true); goOnline();
+    show('cam'); keepAwake(true); goOnline(); watchFrames(); eyeChanged();
   } catch (e) { $('homeMsg').textContent = mediaError(e); }
   $('startCam').disabled = false;
 }
@@ -292,10 +294,9 @@ async function answerViewer(me, run, key, m) {
   pc.onconnectionstatechange = () => { step(pc.connectionState); if (pc.connectionState === 'failed') v.drop(); };
   pc.ondatachannel = ({ channel }) => {
     const tell = () => {
-      const ok = !document.hidden && me.stream.getTracks().length === 2 &&
-        me.stream.getTracks().every((t) => t.readyState === 'live' && !t.muted);
       if (channel.readyState !== 'open') return;
-      channel.send(ok ? 'ok' : 'paused');
+      channel.send(healthy(me) ? 'ok' : 'paused');
+      channel.send(eyeState(me));
       channel.send(lightState());
       channel.send(noise ? 'noise:on' : 'noise:off');
     };
@@ -311,13 +312,14 @@ async function answerViewer(me, run, key, m) {
       if (me.facing === 'user' && /^light:(on|off)$/.test(data)) setLight(data === 'light:on');
       if (data === 'noise:on' && !noise) startNoise(noiseKind);
       if (data === 'noise:off') stopNoise();
+      if (/^eye:(auto|color|night)$/.test(data)) setEyeMode(data.slice(4));
     };
     channel.onopen = opened; channel.onclose = v.drop;
     if (channel.readyState === 'open') opened();
   };
   try {
     await pc.setRemoteDescription({ type: 'offer', sdp: offer });
-    if (!full) me.stream.getTracks().forEach((t) => pc.addTrack(t, me.stream));
+    if (!full) [videoOut(me), me.stream.getAudioTracks()[0]].forEach((t) => { if (t) pc.addTrack(t, me.stream); });
     await pc.setLocalDescription(await pc.createAnswer());
     await gathered(pc);
     const sdp = pc.localDescription.sdp;
@@ -333,9 +335,21 @@ async function swapTrack(me, constraints) {
   me.stream.getTracks().filter((t) => t.kind === track.kind).forEach((t) => { t.stop(); me.stream.removeTrack(t); });
   me.stream.addTrack(track);
   $('preview').srcObject = me.stream;
-  for (const { pc } of me.viewers.values()) {
-    const tr = pc.getTransceivers().find((t) => t.receiver.track.kind === track.kind);
-    if (tr) tr.sender.replaceTrack(track).catch(() => {});
+  if (track.kind === 'video') { watchFrames(); eyeNewCamera(me); }
+  sendTracks(me);
+}
+// Point every viewer at the right tracks: the microphone, and the raw or night-filtered picture.
+function sendTracks(me) {
+  const out = { video: videoOut(me), audio: me.stream.getAudioTracks()[0] };
+  for (const v of me.viewers.values()) {
+    if (v.full) continue;
+    for (const t of v.pc.getTransceivers()) {
+      const track = out[t.receiver.track.kind];
+      if (!track || t.sender.track === track) continue;
+      t.sender.replaceTrack(track).catch(() => {
+        if (cam === me && v.pc.signalingState !== 'closed' && me.eye.filter && track === me.eye.filter.track) filterFailed(me);
+      });
+    }
   }
 }
 async function flipCamera() {
@@ -371,6 +385,7 @@ function stopCamera() {
   if (me.relay) me.relay.close();
   me.stream.getTracks().forEach((t) => t.stop());
   $('dark').classList.remove('glow'); $('dark').hidden = true;
+  dropFilter(me);
   cam = null; $('preview').srcObject = null;
   keepAwake(false); show('home');
 }
@@ -406,6 +421,321 @@ $('share').onclick = async () => {
     else { await navigator.clipboard.writeText(url); camStatus('Link copied. Anyone with it can watch.'); }
   } catch (e) { if (e.name !== 'AbortError') camStatus('Could not share. Read out the passcode instead.'); }
 };
+
+/* ---------- Night vision ----------
+   me.stream always holds the raw camera. In low light a WebGL filter cleans up and brightens each
+   frame here, before video compression can destroy the dark detail, and viewers get the filter's
+   track instead. It amplifies the light there is; it can't see in total darkness. */
+const NIGHT_ON = 0.16, NIGHT_OFF = 0.28; // average brightness of the raw picture, 0 to 1
+const SWITCH_DELAY = 1500; // ms the light must stay past a level before switching
+const FRAME_LIMIT = 4000; // ms without a new camera frame before the picture counts as frozen
+const EYE_MODES = ['auto', 'color', 'night'], EYE_NAMES = { auto: 'Auto', color: 'Color', night: 'Night' };
+
+function newEye() {
+  const saved = store.get('eyeMode');
+  return {
+    mode: EYE_MODES.includes(saved) ? saved : 'auto', night: false, filter: null, broken: !canCountFrames, failures: 0,
+    level: null, since: 0, settle: 0, probe: false, skipAbove: 0, retryAt: 0,
+    exposure: 0, manualAt: 0, manualFrom: null, touched: false, tuning: Promise.resolve(),
+  };
+}
+const rawVideo = (me) => me.stream.getVideoTracks()[0];
+const filtering = (me) => me.eye.night && me.eye.filter && me.eye.filter.ready;
+const videoOut = (me) => filtering(me) ? me.eye.filter.track : rawVideo(me);
+
+/* Counting real camera frames. A stopped camera leaves a still picture, and a canvas track still
+   says it is live, so 'ok' is only sent while new frames keep arriving. */
+const canCountFrames = 'requestVideoFrameCallback' in HTMLVideoElement.prototype || 'getVideoPlaybackQuality' in HTMLVideoElement.prototype;
+let frameRequest = 0, frameCount = 0, calledAt = 0;
+function watchFrames() {
+  const video = $('preview');
+  if (!video.requestVideoFrameCallback) return;
+  video.cancelVideoFrameCallback(frameRequest);
+  const next = () => { frameRequest = video.requestVideoFrameCallback(() => { if (cam) { next(); calledAt = performance.now(); newFrame(); } }); };
+  next();
+}
+// Backup for browsers without frame callbacks, or that pause them while the video is covered.
+setInterval(() => {
+  const video = $('preview');
+  if (!cam || !video.getVideoPlaybackQuality) return;
+  const n = video.getVideoPlaybackQuality().totalVideoFrames, more = n > frameCount;
+  frameCount = n;
+  if (more && performance.now() - calledAt > 300) newFrame();
+}, 100);
+function newFrame() {
+  const me = cam;
+  me.lastFrame = performance.now();
+  if (!me.eye.night || !me.eye.filter) return;
+  try {
+    const first = !me.eye.filter.ready;
+    if (!me.eye.filter.draw($('preview'))) return;
+    if (first) { $('nightView').hidden = false; sendTracks(me); eyeChanged(); }
+  } catch { filterFailed(me); }
+}
+function healthy(me) {
+  const now = performance.now(), out = videoOut(me);
+  return !document.hidden && me.stream.getTracks().length === 2 &&
+    me.stream.getTracks().every((t) => t.readyState === 'live' && !t.muted) &&
+    out.readyState === 'live' &&
+    (!canCountFrames || now - me.lastFrame < FRAME_LIMIT) &&
+    (!filtering(me) || now - me.eye.filter.drawnAt < FRAME_LIMIT);
+}
+
+/* The filter */
+const VERTEX = 'attribute vec2 p; varying vec2 v; void main() { v = p * .5 + .5; gl_Position = vec4(p, 0., 1.); }';
+// Dark pictures use only a few of 256 levels, so history is kept as 16 bits across two channels.
+// Red counts for more than usual because the night light is red.
+const SHARED = `precision highp float; varying vec2 v;
+  uniform sampler2D camera, past; uniform vec2 pixel; uniform float low, black, gain; uniform bool fresh;
+  float gray(vec2 at) { return dot(texture2D(camera, at).rgb, vec3(.45, .45, .1)); }
+  float old(vec2 at) { vec4 t = texture2D(past, at); return t.r + t.g / 255.; }
+`;
+// Mix 12% of the new frame into the past ones to average out grain. Where the blurred difference
+// stands well above the noise, something moved: use mostly the new frame so it doesn't smear.
+const BLEND = SHARED + `void main() {
+  float d = 0.;
+  for (int x = -1; x <= 1; x++) for (int y = -1; y <= 1; y++) {
+    vec2 at = v + vec2(x, y) * pixel * 2.;
+    d += gray(at) - old(at);
+  }
+  d = abs(d) / 9.;
+  float y = fresh ? gray(v) : mix(old(v), gray(v), mix(.12, .95, smoothstep(low, low * 2., d)));
+  y = clamp(y, 0., 1.) * 255.;
+  gl_FragColor = vec4(floor(y) / 255., fract(y), min(d * 16., 1.), 1.);
+}`;
+const COPY = SHARED + 'void main() { gl_FragColor = texture2D(past, v); }';
+const SHOW = SHARED + 'void main() { gl_FragColor = vec4(vec3(pow(clamp((old(v) - black) * gain, 0., 1.), .8)), 1.); }';
+const SAMPLE_W = 64, SAMPLE_H = 48, MAX_GAIN = 7;
+
+function makeFilter(onLost) {
+  const canvas = document.createElement('canvas');
+  const gl = canvas.getContext('webgl', { alpha: false, antialias: false, depth: false, preserveDrawingBuffer: true });
+  if (!gl || !canvas.captureStream) throw new Error('not supported');
+  const shader = (type, source) => {
+    const sh = gl.createShader(type);
+    gl.shaderSource(sh, source); gl.compileShader(sh);
+    if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    return sh;
+  };
+  const program = (source) => {
+    const pr = gl.createProgram(), at = {};
+    gl.attachShader(pr, shader(gl.VERTEX_SHADER, VERTEX)); gl.attachShader(pr, shader(gl.FRAGMENT_SHADER, source));
+    gl.bindAttribLocation(pr, 0, 'p'); gl.linkProgram(pr);
+    if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr));
+    for (const u of ['camera', 'past', 'pixel', 'low', 'black', 'gain', 'fresh']) at[u] = gl.getUniformLocation(pr, u);
+    return { pr, at };
+  };
+  const blend = program(BLEND), copy = program(COPY), show = program(SHOW);
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+  const texture = (smooth) => {
+    const t = gl.createTexture(), f = smooth ? gl.LINEAR : gl.NEAREST;
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    for (const [k, x] of [[gl.TEXTURE_MIN_FILTER, f], [gl.TEXTURE_MAG_FILTER, f], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, x);
+    return t;
+  };
+  const target = () => ({ tex: texture(false), fb: gl.createFramebuffer() });
+  const size = (t, w, h) => {
+    gl.bindTexture(gl.TEXTURE_2D, t.tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, t.fb);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t.tex, 0);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('no framebuffer');
+  };
+  const camera = texture(true), sample = target(), bytes = new Uint8Array(SAMPLE_W * SAMPLE_H * 4);
+  let now = target(), past = target(), fresh = true, black = 0, white = 1, noiseLevel = 0;
+  size(sample, SAMPLE_W, SAMPLE_H);
+  const run = ({ pr, at }, fb, w, h, from) => {
+    gl.useProgram(pr); gl.bindFramebuffer(gl.FRAMEBUFFER, fb); gl.viewport(0, 0, w, h);
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, from);
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, camera);
+    gl.uniform1i(at.camera, 0); gl.uniform1i(at.past, 1);
+    gl.uniform2f(at.pixel, 1 / canvas.width, 1 / canvas.height);
+    gl.uniform1f(at.low, Math.max(0.008, noiseLevel * 4.5)); // noiseLevel is a median, so this is about 3 sigma
+    gl.uniform1f(at.black, black); gl.uniform1f(at.gain, Math.min(MAX_GAIN, 1 / Math.max(white - black, 0.01)));
+    gl.uniform1i(at.fresh, fresh ? 1 : 0);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  };
+  const ease = (from, to, ms) => fresh ? to : from + (to - from) * (1 - Math.exp(-ms / 1000)); // gradual, so no flicker
+  canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); onLost(); });
+
+  const me = {
+    canvas, ready: false, drawnAt: 0,
+    restart() { fresh = true; },
+    pause() { me.ready = false; fresh = true; },
+    draw(video) {
+      const w = video.videoWidth, h = video.videoHeight, time = performance.now(), ms = Math.min(500, time - me.drawnAt);
+      if (!w || !h || video.readyState < 2) return false;
+      if (gl.isContextLost()) throw new Error('context lost');
+      if (canvas.width !== w || canvas.height !== h || !me.sized) {
+        canvas.width = w; canvas.height = h; size(now, w, h); size(past, w, h); fresh = me.sized = true;
+      }
+      gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, camera);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, video);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+      run(blend, now.fb, w, h, past.tex);
+      [now, past] = [past, now];
+
+      run(copy, sample.fb, SAMPLE_W, SAMPLE_H, past.tex);
+      gl.readPixels(0, 0, SAMPLE_W, SAMPLE_H, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+      const n = SAMPLE_W * SAMPLE_H, light = new Float32Array(n), change = new Float32Array(n);
+      for (let i = 0; i < n; i++) { light[i] = bytes[i * 4] / 255 + bytes[i * 4 + 1] / 65025; change[i] = bytes[i * 4 + 2] / 4080; }
+      light.sort(); change.sort();
+      black = ease(black, light[Math.floor(n * 0.01)], ms);
+      white = ease(white, light[Math.floor(n * 0.995)], ms);
+      if (!fresh) noiseLevel += (Math.min(change[n >> 1], 0.02) - noiseLevel) * 0.2; // most of the picture is still
+      fresh = false;
+
+      run(show, null, w, h, past.tex);
+      if (!me.ready && gl.getError()) throw new Error('drawing failed');
+      me.ready = true; me.drawnAt = time;
+      return true;
+    },
+    close() { me.track.stop(); canvas.remove(); const x = gl.getExtension('WEBGL_lose_context'); if (x) x.loseContext(); },
+  };
+  me.track = canvas.captureStream().getVideoTracks()[0];
+  if (!me.track) throw new Error('no canvas track');
+  return me;
+}
+function dropFilter(me) {
+  const f = me.eye.filter;
+  me.eye.filter = null; $('nightView').hidden = true;
+  if (f) f.close();
+}
+// Go back to the normal picture. Try again later, but give up after three failures.
+function filterFailed(me) {
+  if (cam !== me || !me.eye.filter) return;
+  if (++me.eye.failures >= 3) me.eye.broken = true;
+  const f = me.eye.filter;
+  me.eye.filter = null; setNight(me, false);
+  f.close();
+  me.eye.settle = performance.now() + 5000;
+}
+
+function setNight(me, on) {
+  const eye = me.eye;
+  if (on && !eye.filter) {
+    try {
+      const f = makeFilter(() => { if (eye.filter === f) filterFailed(me); });
+      eye.filter = f; $('nightView').replaceChildren(f.canvas);
+    } catch { eye.broken = true; on = false; }
+  }
+  const changed = eye.night !== on;
+  eye.night = on; eye.probe = false; eye.since = eye.skipAbove = eye.manualAt = 0; eye.manualFrom = null;
+  if (!on) { $('nightView').hidden = true; if (eye.filter) eye.filter.pause(); }
+  if (changed) { expose(me, on ? 1 : 0); sendTracks(me); }
+  eyeChanged();
+}
+function eyeNewCamera(me) {
+  const eye = me.eye;
+  eye.touched = eye.probe = false; eye.since = eye.skipAbove = eye.manualAt = 0; eye.manualFrom = null;
+  if (eye.filter) eye.filter.restart();
+  if (eye.night) expose(me, 1); else eye.settle = performance.now() + 1000;
+}
+
+/* Exposure. 0: normal. 1: about 10 frames a second, so each can gather more light, and brighter if
+   the phone offers that. 2: longest shutter and high ISO. Everything here is optional; iPhones may
+   ignore it. */
+function expose(me, step) {
+  const eye = me.eye, track = rawVideo(me);
+  eye.exposure = step; eye.settle = performance.now() + 2000;
+  eye.tuning = eye.tuning.then(async () => {
+    if (cam !== me || rawVideo(me) !== track || track.readyState !== 'live') return;
+    const { width, height, frameRate } = videoWant(me.facing);
+    // Chrome refuses frame rate and exposure in the same request.
+    try { await track.applyConstraints({ width, height, frameRate: step ? { ideal: 10 } : frameRate }); } catch {}
+    const can = capabilities(track), set = {}, has = (mode) => (can.exposureMode || []).includes(mode);
+    if (step === 2) {
+      set.exposureMode = 'manual';
+      set.exposureTime = Math.min(can.exposureTime.max, 900); // in 0.1 ms, so 90 ms
+      set.iso = Math.min(can.iso.max, 1600);
+    } else if (step || eye.touched) {
+      if (has('continuous')) set.exposureMode = 'continuous';
+      if (can.exposureCompensation) set.exposureCompensation = step ? Math.min(can.exposureCompensation.max, 2) : 0;
+    }
+    if (!Object.keys(set).length) return;
+    eye.touched = true;
+    try { await track.applyConstraints({ advanced: [set] }); } catch {}
+  });
+}
+const capabilities = (track) => { try { return track.getCapabilities() || {}; } catch { return {}; } };
+const canManual = (track) => {
+  const can = capabilities(track);
+  return !!(can.exposureTime && can.iso && (can.exposureMode || []).includes('manual') && can.exposureMode.includes('continuous'));
+};
+
+/* Choosing the picture, from the raw camera's brightness and never the filtered one */
+const meter = document.createElement('canvas').getContext('2d', { willReadFrequently: true });
+if (meter) { meter.canvas.width = 32; meter.canvas.height = 24; }
+function measure() {
+  meter.drawImage($('preview'), 0, 0, 32, 24);
+  const px = meter.getImageData(0, 0, 32, 24).data;
+  let sum = 0;
+  for (let i = 0; i < px.length; i += 4) sum += px[i] * 0.45 + px[i + 1] * 0.45 + px[i + 2] * 0.1;
+  return sum / (px.length / 4) / 255;
+}
+function eyeTick(me, now) {
+  const eye = me.eye, level = eye.level;
+  if (eye.broken || now < eye.settle) return;
+  if (eye.mode !== 'auto' && eye.night !== (eye.mode === 'night')) return setNight(me, !eye.night);
+  const held = (yes) => { if (!yes) eye.since = 0; else eye.since = eye.since || now; return yes && now - eye.since >= SWITCH_DELAY; };
+
+  if (eye.night && !eye.probe) {
+    // Still very dark: try the longest exposure, and undo it if that didn't help or is far too bright.
+    if (eye.manualFrom !== null) {
+      const helped = level > eye.manualFrom * 1.1 && level < 0.5;
+      eye.manualFrom = null;
+      if (!helped) return expose(me, 1);
+    } else if (eye.exposure === 2 && level > 0.5) return expose(me, 1);
+    else if (eye.exposure === 1 && level < 0.08 && now >= eye.manualAt && canManual(rawVideo(me))) {
+      eye.manualFrom = level; eye.manualAt = now + 120000;
+      return expose(me, 2);
+    }
+  }
+  if (eye.mode !== 'auto') return;
+  if (!eye.night) { if (held(level < NIGHT_ON)) setNight(me, true); return; }
+  if (!eye.probe) {
+    // Night exposure alone can make the raw picture look bright. So before leaving night mode, go
+    // back to normal exposure behind the filter and check that the room really is light.
+    if (held(level > NIGHT_OFF && (level > eye.skipAbove || now > eye.retryAt))) {
+      eye.probe = true; eye.since = 0; eye.nightLevel = level; eye.nightExposure = eye.exposure;
+      expose(me, 0);
+    }
+  } else if (level <= NIGHT_OFF) {
+    eye.probe = false; eye.since = 0; eye.skipAbove = eye.nightLevel + 0.06; eye.retryAt = now + 120000;
+    expose(me, eye.nightExposure);
+  } else if (held(true)) setNight(me, false);
+}
+setInterval(() => {
+  const me = cam, now = performance.now();
+  if (!me || !meter || document.hidden || now - me.lastFrame > 1000 || $('preview').readyState < 2) return;
+  try { me.eye.level = measure(); } catch { return; }
+  eyeTick(me, now);
+  eyeLabel();
+}, 250);
+
+const eyeState = (me) => me.eye.broken ? 'eye:none' : `eye:${me.eye.mode}:${me.eye.night ? 'night' : 'color'}`;
+const eyeText = (mode, now) => `View: ${EYE_NAMES[mode]}${mode === 'auto' && now === 'night' ? ' (night)' : ''}`;
+const nextMode = (mode) => EYE_MODES[(EYE_MODES.indexOf(mode) + 1) % EYE_MODES.length];
+function eyeLabel() {
+  const eye = cam.eye, light = eye.level === null ? '' : `, light ${Math.round(eye.level * 100)}%`;
+  $('eye').disabled = eye.broken;
+  $('eye').textContent = eye.broken ? 'View: Color' : eyeText(eye.mode, eye.night ? 'night' : 'color');
+  $('eyeStatus').textContent = (eye.broken ? "Night vision isn't available on this phone. Showing normal video" : eye.night ? 'Night vision' : 'Color') + light;
+}
+function eyeChanged() { eyeLabel(); tellAll(); }
+function setEyeMode(mode) {
+  const me = cam;
+  me.eye.mode = mode; me.eye.settle = me.eye.since = 0; store.set('eyeMode', mode);
+  if (!me.eye.broken && mode !== 'auto' && me.eye.night !== (mode === 'night')) setNight(me, mode === 'night');
+  else {
+    if (me.eye.probe) { me.eye.probe = false; expose(me, 1); }
+    eyeChanged();
+  }
+}
+$('eye').onclick = () => setEyeMode(nextMode(cam.eye.mode));
 
 /* ---------- White noise (made on the camera phone, so it needs no connection) ---------- */
 let audio = null;
@@ -513,7 +843,7 @@ function hangUp(me) {
   clearTimeout(me.retry);
   if (me.relay) me.relay.close();
   if (me.pc) me.pc.close();
-  me.relay = me.pc = me.channel = null; me.up = false; $('light').hidden = $('noiseRemote').hidden = true;
+  me.relay = me.pc = me.channel = null; me.up = false; $('light').hidden = $('noiseRemote').hidden = $('eyeRemote').hidden = true;
 }
 function redial(me, text) {
   if (view !== me) return;
@@ -569,6 +899,12 @@ async function dial(me) {
       me.noise = data === 'noise:on';
       $('noiseRemote').hidden = false;
       $('noiseRemote').textContent = me.noise ? 'Turn noise off' : 'Turn noise on';
+      return;
+    }
+    if (data.startsWith('eye:')) {
+      const [, mode, now] = data.split(':');
+      $('eyeRemote').hidden = !EYE_NAMES[mode];
+      if (EYE_NAMES[mode]) { me.eyeMode = mode; $('eyeRemote').textContent = eyeText(mode, now); }
       return;
     }
     if (data !== 'ok' && data !== 'paused') return;
@@ -655,6 +991,9 @@ $('light').onclick = () => {
 };
 $('noiseRemote').onclick = () => {
   if (view.channel && view.channel.readyState === 'open') view.channel.send(view.noise ? 'noise:off' : 'noise:on');
+};
+$('eyeRemote').onclick = () => {
+  if (view.channel && view.channel.readyState === 'open') view.channel.send('eye:' + nextMode(view.eyeMode));
 };
 const BOOST = [1, 2, 4]; // brightens a dim picture; it can't add light that isn't there
 let boost = 0;
